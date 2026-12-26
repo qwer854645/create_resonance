@@ -15,7 +15,7 @@ sealed interface PlayerIntent {
 
     data object AudioHanged : PlayerIntent
 
-    data object AudioFinished : PlayerIntent
+    data class AudioFinished(val streamGeneration: Int) : PlayerIntent
 
     data class Shutdown(
         val cancelTrail: Boolean,
@@ -42,5 +42,6 @@ sealed interface PlayerIntent {
     data class StreamFailed(
         val shouldDisableSeek: Boolean = false,
         val shouldRetry: Boolean = false,
+        val streamGeneration: Int,
     ) : PlayerIntent
 }

@@ -7,6 +7,7 @@ import com.simibubi.create.foundation.utility.IInteractionChecker
 import io.github.qwer854645.createresonance.audio.midi.GeneralMidiInstruments
 import io.github.qwer854645.createresonance.audio.midi.MidiEngine
 import io.github.qwer854645.createresonance.foundation.network.packet.MusicBoxActionPacket
+import io.github.qwer854645.createresonance.foundation.network.packet.MusicBoxPlaybackPacket
 import io.github.qwer854645.createresonance.foundation.registry.ModPackets
 import io.github.qwer854645.createresonance.audio.midi.MidiPlayerInstance
 import io.github.qwer854645.createresonance.audio.midi.advancePlaybackHead
@@ -23,6 +24,8 @@ import net.minecraft.core.HolderLookup
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.network.chat.Component
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.Clearable
 import net.minecraft.world.Containers
 import net.minecraft.world.MenuProvider
@@ -348,14 +351,18 @@ class MusicBoxBehaviour(
     /** Last conductor that pushed ensemble state (section boxes). */
     var linkedConductorPos: BlockPos? = null
         private set
+    private var linkedConductorId: UUID? = null
 
+    private var midiContentHash: Int = 0
     var midiBytes: ByteArray? = null
-        private set
+        private set(value) {
+            if (field === value) return
+            field = value
+            midiContentHash = value?.contentHashCode() ?: 0
+        }
     var displayName: String = ""
         private set
 
-    /** Avoid re-sending up to 512 KiB MIDI on every ensemble / GUI sync packet. */
-    private var lastClientSyncedMidiHash: Int = Int.MIN_VALUE
     /** Song length in seconds (from MIDI); used for natural-end / arm extract. */
     var durationSeconds: Double = 0.0
         private set
@@ -397,6 +404,8 @@ class MusicBoxBehaviour(
 
     /** Client-only: avoid spamming resync while waiting for MidiBytes after a cold HasMidi packet. */
     private var midiResyncRequested: Boolean = false
+    private var lastMidiResyncTime: Long = Long.MIN_VALUE
+    private var indexed = false
 
     // Conductor-authoritative ensemble timeline (server). Prevents drift on rapid ops.
     private var ensembleClockSeconds: Double = 0.0
@@ -438,7 +447,7 @@ class MusicBoxBehaviour(
 
     /** Next client packet must include full MidiBytes (cold clients / after a clear). */
     fun invalidateClientMidiSync() {
-        lastClientSyncedMidiHash = Int.MIN_VALUE
+        // Full snapshots always contain MIDI. Retained for existing change paths.
     }
 
     /** Server: re-push full MIDI payload to clients that lost their cache. */
@@ -621,6 +630,8 @@ class MusicBoxBehaviour(
     fun onSwitchedToSection() {
         playing = false
         linkedConductorPos = null
+        linkedConductorId = null
+        lastAppliedEnsembleEpoch = 0
         // Drop solo-driven payload so we do not keep sounding until the conductor sync arrives.
         midiBytes = null
         displayName = ""
@@ -637,6 +648,8 @@ class MusicBoxBehaviour(
     /** Clear section channel filter / reload from retained score after returning to Solo. */
     fun onReturnedToSolo() {
         linkedConductorPos = null
+        linkedConductorId = null
+        lastAppliedEnsembleEpoch = 0
         playing = false
         clientLoadedHash = 0
         invalidateClientMidiSync()
@@ -887,38 +900,28 @@ class MusicBoxBehaviour(
         val radiusSq = radius * radius
         val origin = be.blockPos
         val myFreq = be.frequency
-        // Iterate loaded chunk block-entities only — O(loaded BEs in AABB), not O(radius³) getBlockEntity.
-        val minCx = (origin.x - radius) shr 4
-        val maxCx = (origin.x + radius) shr 4
-        val minCz = (origin.z - radius) shr 4
-        val maxCz = (origin.z + radius) shr 4
-        for (cx in minCx..maxCx) {
-            for (cz in minCz..maxCz) {
-                if (!level.hasChunk(cx, cz)) continue
-                val chunk = level.getChunk(cx, cz)
-                for ((posBlock, blockEntity) in chunk.blockEntities) {
-                    if (blockEntity !is MusicBoxBlockEntity) continue
-                    if (posBlock == origin) continue
-                    val distSq = posBlock.distSqr(origin)
-                    if (distSq > radiusSq) continue
-                    val ob = blockEntity.behaviour
-                    if (ob.isConductorBlock) continue
-                    if (ob.role != MusicBoxRole.SECTION) continue
-                    if (!myFreq.matches(blockEntity.frequency)) continue
-                    val accept = ensembleAcceptRadius(blockEntity.speed)
-                    if (distSq > accept * accept) continue
-                    ob.applyEnsembleSync(
-                        midi,
-                        name,
-                        playing,
-                        pos,
-                        restart,
-                        origin,
+        for (blockEntity in MusicBoxIndex.nearby(level, origin, radius)) {
+            val posBlock = blockEntity.blockPos
+            if (posBlock == origin) continue
+            val distSq = posBlock.distSqr(origin)
+            if (distSq > radiusSq) continue
+            val ob = blockEntity.behaviour
+            if (ob.isConductorBlock) continue
+            if (ob.role != MusicBoxRole.SECTION) continue
+            if (!myFreq.matches(blockEntity.frequency)) continue
+            val accept = ensembleAcceptRadius(blockEntity.speed)
+            if (distSq > accept * accept) continue
+            ob.applyEnsembleSync(
+                midi,
+                name,
+                playing,
+                pos,
+                restart,
+                origin,
                         epoch,
+                        playerUuid,
                         forceClientSeek = forceClientSeek || restart,
-                    )
-                }
-            }
+            )
         }
     }
 
@@ -930,12 +933,19 @@ class MusicBoxBehaviour(
         restart: Boolean,
         conductorPos: BlockPos,
         epoch: Int,
+        conductorId: UUID?,
         forceClientSeek: Boolean = true,
     ) {
         // Ignore stale packets from rapid conductor ops that arrived out of order.
-        if (epoch > 0 && epoch < lastAppliedEnsembleEpoch) return
+        val sameConductor = linkedConductorPos == conductorPos && linkedConductorId == conductorId
+        if (sameConductor && epoch > 0 && epoch < lastAppliedEnsembleEpoch) return
+        if (!sameConductor) lastAppliedEnsembleEpoch = 0
+        val contentChanged =
+            (midiBytes !== midi && (midiBytes == null || midi == null || !midiBytes!!.contentEquals(midi))) ||
+                displayName != name || !sameConductor
         if (epoch > 0) lastAppliedEnsembleEpoch = epoch
         linkedConductorPos = conductorPos
+        linkedConductorId = conductorId
         if (midi != null) {
             if (midiBytes == null || !midiBytes!!.contentEquals(midi)) {
                 midiBytes = midi
@@ -974,9 +984,57 @@ class MusicBoxBehaviour(
                 pendingRestart = false
             }
         }
-        be.notifyUpdate()
-        be.sendData()
+        if (contentChanged || forceClientSeek || restart) {
+            be.notifyUpdate()
+            be.sendData()
+        } else {
+            sendPlaybackSnapshot()
+        }
         be.setChanged()
+    }
+
+    private fun sendPlaybackSnapshot() {
+        val level = be.level as? ServerLevel ?: return
+        val tag = CompoundTag()
+        tag.putBoolean("Playing", playing)
+        tag.putDouble("Clock", ensemblePositionSeconds())
+        tag.putLong("ClockTime", level.gameTime)
+        tag.putDouble("Rate", ensembleClockRate)
+        tag.putBoolean("HasMidi", midiBytes != null)
+        tag.putInt("MidiHash", midiContentHash)
+        pendingSeek?.let { tag.putDouble("Seek", it) }
+        tag.putBoolean("Restart", pendingRestart)
+        val packet = MusicBoxPlaybackPacket(be.blockPos, playerId(), tag)
+        level.chunkSource.chunkMap.getPlayers(ChunkPos(be.blockPos), false).forEach {
+            ModPackets.sendToPlayer(it, packet)
+        }
+        pendingSeek = null
+        pendingRestart = false
+    }
+
+    fun applyPlaybackSnapshot(tag: CompoundTag) {
+        if (be.level?.isClientSide != true) return
+        if (tag.getBoolean("HasMidi") && (midiBytes == null || midiContentHash != tag.getInt("MidiHash"))) {
+            requestMidiResync()
+            return
+        }
+        playing = tag.getBoolean("Playing")
+        ensembleClockSeconds = tag.getDouble("Clock")
+        ensembleClockGameTime = tag.getLong("ClockTime")
+        ensembleClockRate = tag.getDouble("Rate")
+        if (tag.contains("Seek")) {
+            pendingSeek = tag.getDouble("Seek")
+            pendingRestart = tag.getBoolean("Restart")
+        }
+        if (!playing) MidiEngine.pauseIfPresent(playerId())
+    }
+
+    private fun requestMidiResync() {
+        val now = be.level?.gameTime ?: return
+        if (lastMidiResyncTime != Long.MIN_VALUE && now >= lastMidiResyncTime && now - lastMidiResyncTime < 40L) return
+        lastMidiResyncTime = now
+        midiResyncRequested = true
+        ModPackets.sendToServer(MusicBoxActionPacket(be.blockPos, "resync_midi"))
     }
 
     override fun tick() {
@@ -985,6 +1043,10 @@ class MusicBoxBehaviour(
         syncRoleFromModeSlot()
         enforceRoleFromBlock()
         if (!level.isClientSide) {
+            if (!indexed) {
+                MusicBoxIndex.register(be)
+                indexed = true
+            }
             ensureUuid()
             if (ensembleClockRate != playbackClockRate(be.speed)) onPlaybackSpeedChanged()
             if (isConductorBlock) {
@@ -1002,11 +1064,16 @@ class MusicBoxBehaviour(
                         epoch = ensembleEpoch,
                         forceClientSeek = false,
                     )
-                    be.sendData()
+                    sendPlaybackSnapshot()
                 }
             }
             // Natural end → stop so mechanical arms can extract the score (jukebox parity).
             checkNaturalEnd()
+            // Repair cold clients, including those outside interaction range. Each box
+            // has its own phase so a large ensemble does not broadcast all scores at once.
+            if (playing && midiBytes != null && playbackHeartbeatDue(level.gameTime, playerUuid?.hashCode() ?: be.blockPos.hashCode())) {
+                be.sendData()
+            }
             return
         }
 
@@ -1021,7 +1088,7 @@ class MusicBoxBehaviour(
                 return
             }
         val player = clientMidiPlayer()
-        val hash = bytes.contentHashCode()
+        val hash = midiContentHash
         if (hash != clientLoadedHash) {
             if (player.load(bytes)) {
                 clientLoadedHash = hash
@@ -1191,10 +1258,12 @@ class MusicBoxBehaviour(
         val level = be.level ?: return null
         val other = level.getBlockEntity(pos) as? MusicBoxBlockEntity ?: return null
         val ob = other.behaviour
-        return if (ob.isConductorBlock) ob else null
+        return if (ob.isConductorBlock && (linkedConductorId == null || linkedConductorId == ob.playerUuid)) ob else null
     }
 
     override fun unload() {
+        if (be.level?.isClientSide == false) MusicBoxIndex.remove(be)
+        indexed = false
         be.level?.onClient { _, _ -> releaseClientAudio() }
         super.unload()
     }
@@ -1217,20 +1286,14 @@ class MusicBoxBehaviour(
         sectionChannels.forEach { chList.add(net.minecraft.nbt.IntTag.valueOf(it)) }
         compound.put("SectionChannels", chList)
         // Score item remains the server-side source of truth for solo/conductor.
-        // Client packets: send full MIDI only when payload changes (NeoForge can split large
-        // custom payloads, but rebroadcasting 512 KiB every ensemble tick is still costly).
+        // Full snapshots include content; periodic clock updates use a separate packet.
         compound.putBoolean("HasMidi", midiBytes != null)
         val bytes = midiBytes
-        if (!clientPacket) {
-            bytes?.let { compound.putByteArray("MidiBytes", it) }
-        } else {
-            val hash = bytes?.contentHashCode() ?: 0
-            if (hash != lastClientSyncedMidiHash) {
-                lastClientSyncedMidiHash = hash
-                bytes?.let { compound.putByteArray("MidiBytes", it) }
-            }
-        }
+        // Full updates must be self-contained for new chunk trackers and cold clients.
+        // Periodic playback updates use MusicBoxPlaybackPacket instead.
+        bytes?.let { compound.putByteArray("MidiBytes", it) }
         linkedConductorPos?.let { compound.putLong("LinkedConductor", it.asLong()) }
+        linkedConductorId?.let { compound.putUUID("LinkedConductorId", it) }
         // Solo + conductor: sync timeline so the GUI can show progress.
         if (isConductorBlock || role != MusicBoxRole.SECTION) {
             compound.putDouble("EnsembleClock", ensemblePositionSeconds())
@@ -1308,10 +1371,7 @@ class MusicBoxBehaviour(
         } else if (clientPacket && compound.contains("HasMidi") && compound.getBoolean("HasMidi")) {
             // Omitted MidiBytes with HasMidi=true — keep a warm cache. If cold, ask the server
             // to re-send (otherwise ensemble stays silent until a Solo↔Section toggle).
-            if (midiBytes == null && !midiResyncRequested) {
-                midiResyncRequested = true
-                ModPackets.sendToServer(MusicBoxActionPacket(be.blockPos, "resync_midi"))
-            }
+            if (midiBytes == null) requestMidiResync()
         } else {
             midiBytes = null
         }
@@ -1328,6 +1388,7 @@ class MusicBoxBehaviour(
             } else {
                 null
             }
+        linkedConductorId = if (compound.hasUUID("LinkedConductorId")) compound.getUUID("LinkedConductorId") else null
         if (compound.contains("EnsembleClock")) {
             ensembleClockSeconds = compound.getDouble("EnsembleClock")
             ensembleClockGameTime = compound.getLong("EnsembleClockTime")

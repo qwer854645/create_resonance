@@ -168,6 +168,7 @@ sealed interface EffectPreset {
         private var cachedScanBlockY: Int = Int.MIN_VALUE
         private var cachedScanBlockZ: Int = Int.MIN_VALUE
         private var cachedScanRadius: Int = -1
+        private var cachedScanTime: Long = Long.MIN_VALUE
 
         companion object {
             val effectScope: AudioEffect.Scope =
@@ -264,6 +265,8 @@ sealed interface EffectPreset {
             val moved =
                 cachedCounts == null ||
                     scanRadius != cachedScanRadius ||
+                    level.gameTime < cachedScanTime ||
+                    (cachedScanTime != Long.MIN_VALUE && level.gameTime - cachedScanTime >= 100L) ||
                     kotlin.math.abs(blockX - cachedScanBlockX) > 1 ||
                     kotlin.math.abs(blockY - cachedScanBlockY) > 1 ||
                     kotlin.math.abs(blockZ - cachedScanBlockZ) > 1
@@ -274,6 +277,7 @@ sealed interface EffectPreset {
                 } else {
                     level.scanReverberatorBlocks(positionVec, scanRadius, cursorVec).also {
                         cachedCounts = it
+                        cachedScanTime = level.gameTime
                         cachedScanRadius = scanRadius
                         cachedScanBlockX = blockX
                         cachedScanBlockY = blockY
@@ -359,9 +363,9 @@ private fun Level.scanReverberatorBlocks(
                             (position.value.z + dz).toInt(),
                         )
                     when (shipBlockState.block) {
-                        Blocks.AMETHYST_BLOCK -> roomIncreasers++
-                        Blocks.EMERALD_BLOCK -> dampingIncreasers++
-                        Blocks.DIAMOND_BLOCK -> wetIncreasers++
+                        in roomSet -> roomIncreasers++
+                        in dampSet -> dampingIncreasers++
+                        in wetSet -> wetIncreasers++
                     }
                 }
                 dz += step

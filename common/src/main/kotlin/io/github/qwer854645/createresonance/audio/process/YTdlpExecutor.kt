@@ -1,8 +1,7 @@
 package io.github.qwer854645.createresonance.audio.process
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -46,25 +45,7 @@ class YTdlpExecutor {
                         }
                     }
 
-                val process =
-                    ProcessBuilder(command)
-                        .redirectErrorStream(false)
-                        .start()
-
-                val processId = ProcessLifecycleManager.registerProcess(process)
-
-                try {
-                    // Read stdout and stderr concurrently to prevent pipe-buffer deadlocks.
-                    // Sequential reads can deadlock when the process fills one pipe's OS buffer
-                    // while we're blocked draining the other.
-                    val (output, errorOutput) =
-                        coroutineScope {
-                            val stdout = async { process.inputStream.bufferedReader().use { it.readText() } }
-                            val stderr = async { process.errorStream.bufferedReader().use { it.readText() } }
-                            stdout.await() to stderr.await()
-                        }
-
-                    val exitCode = process.waitFor()
+                val (output, errorOutput, exitCode) = ProbeProcessRunner.run(command, 90_000)
 
                     if (exitCode != 0) {
                         "yt-dlp failed with exit code $exitCode".err()
@@ -118,11 +99,10 @@ class YTdlpExecutor {
                         isLive = isLive,
                         httpHeaders = httpHeaders,
                     )
-                } finally {
-                    ProcessLifecycleManager.destroyProcess(processId)
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                throw IllegalStateException("Error extracting audio info: ${e.message}")
+                throw IllegalStateException("Error extracting audio info: ${e.message}", e)
             }
         }
 

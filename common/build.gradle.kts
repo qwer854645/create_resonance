@@ -18,6 +18,7 @@ neoForge {
 
 dependencies {
     testImplementation(kotlin("stdlib"))
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:${rootProject.property("kotlin_coroutines_version")}")
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.4")
 

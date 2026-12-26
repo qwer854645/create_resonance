@@ -1,6 +1,7 @@
 package io.github.qwer854645.createresonance.foundation.registry
 
 import io.github.qwer854645.createresonance.audio.AudioPlayerManager
+import io.github.qwer854645.createresonance.audio.info.AudioInfoCache
 import io.github.qwer854645.createresonance.audio.process.ProcessLifecycleManager
 import io.github.qwer854645.createresonance.foundation.async.ClientCoroutineScope
 import io.github.qwer854645.createresonance.foundation.eventbus.ClientEvents
@@ -18,6 +19,7 @@ object ModClientLifecycleHandlers {
     fun register() {
         EventBus.onSync<ClientEvents.ClientDisconnectedEvent> { _ ->
             AudioPlayerManager.closeAll(true)
+            AudioInfoCache.clear()
         }
 
         EventBus.on<ClientEvents.ClientDisconnectedEvent> { _ ->
@@ -28,6 +30,7 @@ object ModClientLifecycleHandlers {
         EventBus.onSync<CommonEvents.LevelUnloadEvent> { event ->
             if (event.side == LogicalSide.CLIENT) {
                 AudioPlayerManager.closeAll(true)
+                AudioInfoCache.clear()
                 ClientCoroutineScope.reset()
             }
         }
@@ -35,6 +38,7 @@ object ModClientLifecycleHandlers {
         EventBus.onSync<CommonEvents.GameShuttingDownEvent> { event ->
             if (event.side == LogicalSide.CLIENT) {
                 AudioPlayerManager.closeAll(true)
+                AudioInfoCache.clear()
                 ProcessLifecycleManager.shutdownAll()
                 ClientCoroutineScope.reset()
             }

@@ -7,6 +7,7 @@ import org.tukaani.xz.XZInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
@@ -47,14 +48,14 @@ object BinInstaller {
                     progressCallback?.invoke("extracting", 0.0f, "")
                     extractDownloadedFile(downloadUrl, tempFile, provider)
 
-                    progressCallback?.invoke("completed", 1.0f, "")
-
                     // Clear cache and verify
                     provider.clearCache()
                     return provider.isAvailable().also { available ->
                         if (!available) {
                             "Installation verification failed for $providerName".err()
                             progressCallback?.invoke("failed", 0.0f, "")
+                        } else {
+                            progressCallback?.invoke("completed", 1.0f, "")
                         }
                     }
                 } finally {
@@ -75,7 +76,7 @@ object BinInstaller {
         provider: BinProvider,
     ) {
         when {
-            downloadUrl.endsWith(".zip") -> extractZip(tempFile, provider.directory, provider)
+            downloadUrl.endsWith(".zip") || downloadUrl.endsWith("/zip") -> extractZip(tempFile, provider.directory, provider)
             downloadUrl.endsWith(".tar.xz") -> extractTarXz(tempFile, provider.directory)
             else -> extractSingleFile(tempFile, provider)
         }
@@ -96,47 +97,74 @@ object BinInstaller {
         destination: File,
         progressCallback: ((String, Float, String) -> Unit)? = null,
     ) {
+        repeat(3) { attempt ->
+            try {
+                downloadAttempt(url, destination, progressCallback)
+                return
+            } catch (e: IOException) {
+                if (attempt == 2) throw e
+                "Download attempt ${attempt + 1} failed for $url: ${e.message}; retrying".info()
+                progressCallback?.invoke("downloading", 0.0f, "")
+                Thread.sleep(1000L * (attempt + 1))
+            }
+        }
+    }
+
+    private fun downloadAttempt(
+        url: String,
+        destination: File,
+        progressCallback: ((String, Float, String) -> Unit)?,
+    ) {
         val connection = URL(url).openConnection()
         connection.connectTimeout = 30000
-        connection.readTimeout = 30000
+        connection.readTimeout = 60000
+        connection.setRequestProperty("User-Agent", "Create-Resonance/LibraryInstaller")
+        if (connection is HttpURLConnection) {
+            connection.instanceFollowRedirects = true
+        }
 
-        val contentLength = connection.contentLengthLong
+        try {
+            if (connection is HttpURLConnection && connection.responseCode !in 200..299) {
+                throw IOException("HTTP ${connection.responseCode} ${connection.responseMessage} downloading $url")
+            }
+            val contentLength = connection.contentLengthLong
 
-        connection.getInputStream().use { input ->
-            FileOutputStream(destination).use { output ->
-                val buffer = ByteArray(8192)
-                var bytesRead: Int
-                var totalBytes = 0L
-                val startTime = System.currentTimeMillis()
-                var lastUpdateTime = startTime
-                var lastUpdateBytes = 0L
+            connection.getInputStream().use { input ->
+                FileOutputStream(destination).use { output ->
+                    val buffer = ByteArray(8192)
+                    var bytesRead: Int
+                    var totalBytes = 0L
+                    var lastUpdateTime = System.currentTimeMillis()
+                    var lastUpdateBytes = 0L
 
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
-                    totalBytes += bytesRead
+                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                        output.write(buffer, 0, bytesRead)
+                        totalBytes += bytesRead
 
-                    val currentTime = System.currentTimeMillis()
-                    val timeSinceLastUpdate = currentTime - lastUpdateTime
+                        val currentTime = System.currentTimeMillis()
+                        val timeSinceLastUpdate = currentTime - lastUpdateTime
 
-                    if (timeSinceLastUpdate >= 100) {
-                        val bytesSinceLastUpdate = totalBytes - lastUpdateBytes
-                        val speedBytesPerSec = (bytesSinceLastUpdate * 1000.0 / timeSinceLastUpdate).toLong()
-                        val speedText = formatSpeed(speedBytesPerSec)
-
-                        val progress =
-                            if (contentLength > 0) {
-                                totalBytes.toFloat() / contentLength.toFloat()
-                            } else {
-                                0.0f
-                            }
-
-                        progressCallback?.invoke("downloading", progress, speedText)
-
-                        lastUpdateTime = currentTime
-                        lastUpdateBytes = totalBytes
+                        if (timeSinceLastUpdate >= 100) {
+                            val bytesSinceLastUpdate = totalBytes - lastUpdateBytes
+                            val speedBytesPerSec = (bytesSinceLastUpdate * 1000.0 / timeSinceLastUpdate).toLong()
+                            val progress =
+                                if (contentLength > 0) {
+                                    totalBytes.toFloat() / contentLength.toFloat()
+                                } else {
+                                    0.0f
+                                }
+                            progressCallback?.invoke("downloading", progress, formatSpeed(speedBytesPerSec))
+                            lastUpdateTime = currentTime
+                            lastUpdateBytes = totalBytes
+                        }
+                    }
+                    if (totalBytes == 0L || (contentLength >= 0 && totalBytes != contentLength)) {
+                        throw IOException("Incomplete download from $url: received $totalBytes bytes, expected $contentLength")
                     }
                 }
             }
+        } finally {
+            (connection as? HttpURLConnection)?.disconnect()
         }
     }
 

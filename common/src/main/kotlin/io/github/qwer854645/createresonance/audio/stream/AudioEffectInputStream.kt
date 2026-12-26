@@ -32,11 +32,11 @@ class AudioEffectInputStream(
     private val rawReadSize get() = (bytesPerSecond * 0.02).toInt().coerceAtLeast(4096)
 
     // Chunk-based deques — each entry is a ByteArray chunk
-    private val rawAudioBuffer = ArrayDeque<ByteArray>()
+    private val rawAudioBuffer = ArrayDeque<ByteChunk>()
     private var rawAudioBufferSize = 0
     private val rawBufferLock = Any()
 
-    private val processedAudioBuffer = ArrayDeque<ByteArray>()
+    private val processedAudioBuffer = ArrayDeque<ByteChunk>()
     private var processedAudioBufferSize = 0
     private val processedBufferLock = Any()
 
@@ -127,7 +127,7 @@ class AudioEffectInputStream(
                     else -> {
                         val chunk = rawReadBuffer.copyOf(bytesRead)
                         synchronized(rawBufferLock) {
-                            rawAudioBuffer.addLast(chunk)
+                            rawAudioBuffer.addLast(ByteChunk(chunk))
                             rawAudioBufferSize += bytesRead
                         }
 
@@ -245,7 +245,7 @@ class AudioEffectInputStream(
             if (chunk.isEmpty()) return false
 
             synchronized(processedBufferLock) {
-                processedAudioBuffer.addLast(chunk)
+                processedAudioBuffer.addLast(ByteChunk(chunk))
                 processedAudioBufferSize += chunk.size
             }
             return true
@@ -275,7 +275,7 @@ class AudioEffectInputStream(
             val outputChunk = outputByteBuffer.copyOf(outputByteCount)
 
             synchronized(processedBufferLock) {
-                processedAudioBuffer.addLast(outputChunk)
+                processedAudioBuffer.addLast(ByteChunk(outputChunk))
                 processedAudioBufferSize += outputByteCount
             }
         }
@@ -306,7 +306,7 @@ class AudioEffectInputStream(
         val outputChunk = outputByteBuffer.copyOf(outputByteCount)
 
         synchronized(processedBufferLock) {
-            processedAudioBuffer.addLast(outputChunk)
+            processedAudioBuffer.addLast(ByteChunk(outputChunk))
             processedAudioBufferSize += outputByteCount
         }
 
@@ -324,15 +324,9 @@ class AudioEffectInputStream(
 
         while (remaining > 0 && rawAudioBuffer.isNotEmpty()) {
             val head = rawAudioBuffer.first()
-            val take = minOf(remaining, head.size)
-            System.arraycopy(head, 0, result, offset, take)
-
-            if (take == head.size) {
+            val take = head.drain(result, offset, remaining)
+            if (head.remaining == 0) {
                 rawAudioBuffer.removeFirst()
-            } else {
-                // Partial consume — replace head with remainder
-                val leftover = head.copyOfRange(take, head.size)
-                rawAudioBuffer[0] = leftover
             }
 
             rawAudioBufferSize -= take
@@ -359,13 +353,9 @@ class AudioEffectInputStream(
         synchronized(processedBufferLock) {
             while (remaining > 0 && processedAudioBuffer.isNotEmpty()) {
                 val head = processedAudioBuffer.first()
-                val take = minOf(remaining, head.size)
-                System.arraycopy(head, 0, b, offset, take)
-
-                if (take == head.size) {
+                val take = head.drain(b, offset, remaining)
+                if (head.remaining == 0) {
                     processedAudioBuffer.removeFirst()
-                } else {
-                    processedAudioBuffer[0] = head.copyOfRange(take, head.size)
                 }
 
                 processedAudioBufferSize -= take

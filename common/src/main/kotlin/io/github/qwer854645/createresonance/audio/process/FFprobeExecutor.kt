@@ -1,8 +1,7 @@
 package io.github.qwer854645.createresonance.audio.process
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -44,22 +43,7 @@ class FFprobeExecutor {
                         url,
                     )
 
-                val process =
-                    ProcessBuilder(command)
-                        .redirectErrorStream(false)
-                        .start()
-
-                val processId = ProcessLifecycleManager.registerProcess(process)
-
-                try {
-                    val (output, _) =
-                        coroutineScope {
-                            val stdout = async { process.inputStream.bufferedReader().use { it.readText() } }
-                            val stderr = async { process.errorStream.bufferedReader().use { it.readText() } }
-                            stdout.await() to stderr.await()
-                        }
-
-                    val exitCode = process.waitFor()
+                val (output, _, exitCode) = ProbeProcessRunner.run(command, 30_000)
 
                     if (exitCode != 0 ||
                         output.isBlank()
@@ -118,11 +102,10 @@ class FFprobeExecutor {
                         sampleRate = sampleRate,
                         isLive,
                     )
-                } finally {
-                    ProcessLifecycleManager.destroyProcess(processId)
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                throw IllegalStateException("FFprobeExecutor: probe failed for $url: ${e.message}")
+                throw IllegalStateException("FFprobeExecutor: probe failed for $url: ${e.message}", e)
             }
         }
 }

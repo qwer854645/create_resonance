@@ -1,20 +1,13 @@
 package io.github.qwer854645.createresonance.audio.info
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import io.github.qwer854645.createresonance.audio.process.FFprobeExecutor
 import io.github.qwer854645.createresonance.audio.process.YTdlpExecutor
 import io.github.qwer854645.createresonance.config.ClientConfig
 import io.github.qwer854645.createresonance.foundation.debug
-import io.github.qwer854645.createresonance.foundation.err
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.time.Instant
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 
 /**
  * FFMPEG ready audio data
@@ -32,6 +25,8 @@ data class AudioInfo(
         suspend fun resolveUrl(rawUrl: String): AudioInfo =
             try {
                 AudioInfoCache.getAudioInfo(rawUrl, AudioInfoCache.InfoExtractionStrategy.Companion.FFProbeStrat)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (ClientConfig.debugAudioPlayer.get()) {
                     "[AUDIO PLAYER MAYBE FAIL] Url extraction with FFProbe failed, please check why\n cause:${e.message ?: "no explicit cause.. wtf"}"
@@ -46,8 +41,11 @@ data class AudioInfo(
  * [AudioInfo] Cache
  */
 object AudioInfoCache {
-    private val cache = ConcurrentHashMap<String, AudioInfo>()
-    private val CACHE_TTL_MS = 15.minutes.inWholeMilliseconds
+    private val cache = ExpiringCache<String, AudioInfo>(256, 15.minutes.inWholeMilliseconds)
+    private val cacheLock = Any()
+    private var generation = 0L
+    private data class RequestKey(val url: String, val strategy: InfoExtractionStrategy, val generation: Long)
+    private val requests = SharedRequests<RequestKey, AudioInfo>()
     private val ytdlpWrapper: YTdlpExecutor by lazy { YTdlpExecutor() }
     private val ffprobeWrapper: FFprobeExecutor by lazy { FFprobeExecutor() }
 
@@ -69,21 +67,27 @@ object AudioInfoCache {
         url: String,
         strategy: InfoExtractionStrategy,
     ): AudioInfo {
+        val requestGeneration = synchronized(cacheLock) { generation }
         cache[url]?.let { entry ->
             if (!isUrlStillValid(entry.audioUrl)) {
                 cache.remove(url)
                 return@let
             }
 
-            if (System.currentTimeMillis() - entry.timestamp >= CACHE_TTL_MS) {
-                cache.remove(url)
-            } else {
-                return entry
-            }
+            return entry
         }
 
-        val extractedInfo = strategy.extract(url)
-        return extractedInfo.also { cache[url] = it }
+        return requests.get(RequestKey(url, strategy, requestGeneration)) {
+            // Another request may have populated the cache before this task starts.
+            synchronized(cacheLock) {
+                if (generation != requestGeneration) throw CancellationException("Audio session ended")
+                cache[url]?.takeIf { isUrlStillValid(it.audioUrl) }
+            } ?: strategy.extract(url).also {
+                synchronized(cacheLock) {
+                    if (generation == requestGeneration) cache[url] = it
+                }
+            }
+        }
     }
 
     private fun isUrlStillValid(audioUrl: String): Boolean {
@@ -91,19 +95,24 @@ object AudioInfoCache {
             val expire =
                 URI
                     .create(audioUrl)
-                    .query
+                    .query ?: return true
+            val expiry = expire
                     .split("&")
                     .firstOrNull { it.startsWith("expire=") }
                     ?.substringAfter("expire=")
                     ?.toLong()
                     ?: return true
-            Instant.ofEpochSecond(expire).isAfter(Instant.now())
+            Instant.ofEpochSecond(expiry).isAfter(Instant.now())
         } catch (e: Exception) {
             true
         }
     }
 
-    fun clear() = cache.clear()
+    fun clear() = synchronized(cacheLock) {
+        generation++
+        cache.clear()
+        requests.clear()
+    }
 
-    fun size(): Int = cache.size
+    fun size(): Int = cache.size()
 }

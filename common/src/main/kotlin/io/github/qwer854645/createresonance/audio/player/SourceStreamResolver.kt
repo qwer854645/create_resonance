@@ -2,6 +2,8 @@ package io.github.qwer854645.createresonance.audio.player
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import io.github.qwer854645.createresonance.audio.info.AudioInfo
 import io.github.qwer854645.createresonance.audio.process.FFmpegExecutor
 import io.github.qwer854645.createresonance.audio.source.AudioSource
@@ -64,17 +66,23 @@ object SourceStreamResolver {
 
                 is StreamAudioSource -> {
                     val stream = source.streamRetriever()
+                    var transferred = false
+                    try {
                     if (adjustedPosition > 0) {
                         val positionWithinDuration = skipStreamToOffset(stream, adjustedPosition, info.sampleRate.toInt())
                         if (!positionWithinDuration) {
                             return Result(status = Result.StreamStatus.FINISHED, inputStream = null, info)
                         }
                     }
+                    coroutineContext.ensureActive()
                     return Result(
                         status = Result.StreamStatus.OK,
                         inputStream = stream,
                         info,
-                    )
+                    ).also { transferred = true }
+                    } finally {
+                        if (!transferred) runCatching { stream.close() }
+                    }
                 }
             }
         return result
@@ -97,6 +105,7 @@ object SourceStreamResolver {
 
         return withContext(Dispatchers.IO) {
             while (remaining > 0) {
+                coroutineContext.ensureActive()
                 val toRead = minOf(remaining, buf.size.toLong()).toInt()
                 val read = inputStream.read(buf, 0, toRead)
                 if (read <= 0) {

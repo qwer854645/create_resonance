@@ -12,6 +12,7 @@ import java.nio.ByteBuffer
 class MidiData private constructor(
     private val data: ByteArray,
 ) {
+    private val contentHash = data.contentHashCode()
     fun toByteArray(): ByteArray = data.copyOf()
 
     val size: Int get() = data.size
@@ -21,7 +22,7 @@ class MidiData private constructor(
     override fun equals(other: Any?): Boolean =
         other is MidiData && data.contentEquals(other.data)
 
-    override fun hashCode(): Int = data.contentHashCode()
+    override fun hashCode(): Int = contentHash
 
     override fun toString(): String = "MidiData(${data.size} bytes)"
 

@@ -64,6 +64,9 @@ class LibraryDisclaimerScreen
     private enum class State { DISCLAIMER, STATUS, SKIPPED }
 
     private var currentState = State.DISCLAIMER
+    private var initializedState = false
+    private var manualScroll = 0
+    private var manualMaxScroll = 0
     private var hoveredCardIndex: Int? = null
     private val cardDimensions = mutableListOf<CardDimensions>()
 
@@ -73,22 +76,22 @@ class LibraryDisclaimerScreen
 
     // Constants - centralized for easier theming
     private object Theme {
-        const val CARD_BG = 0x50000000
-        const val CARD_BG_HOVER = 0x70000000
-        const val BORDER = 0xFF444444.toInt()
-        const val BORDER_HOVER = 0xFF6699FF.toInt()
-        const val ACCENT = 0xFFFFAA00.toInt()
-        const val ACCENT_BRIGHT = 0xFF00AAFF.toInt()
-        const val HEADER = 0xFF00AA00.toInt()
+        const val CARD_BG = 0xFF242B2D.toInt()
+        const val CARD_BG_HOVER = 0xFF303735.toInt()
+        const val BORDER = 0xFF414743.toInt()
+        const val BORDER_HOVER = 0xFFB69A64.toInt()
+        const val ACCENT = 0xFFE0C18A.toInt()
+        const val ACCENT_BRIGHT = 0xFFB69A64.toInt()
+        const val HEADER = 0xFFA7C4A0.toInt()
         const val ERROR = 0x50FF0000
         const val INSTALLING = 0x5000AAFF
         const val WARNING = 0x50FF6600
 
-        const val GREEN = 0x00FF00
-        const val GREEN_LIGHT = 0x88FF88
+        const val GREEN = 0xA7C4A0
+        const val GREEN_LIGHT = 0xA7C4A0
         const val RED = 0xFF5555
         const val RED_LIGHT = 0xFF8888
-        const val BLUE = 0x55AAFF
+        const val BLUE = 0xA7C6CB
         const val GRAY = 0xAAAAAA
         const val GRAY_LIGHT = 0xBBBBBB
         const val GRAY_DARK = 0x666666
@@ -97,8 +100,8 @@ class LibraryDisclaimerScreen
 
     private object Layout {
         const val BUTTON_WIDTH = 150
-        const val BUTTON_HEIGHT = 24
-        const val BUTTON_GAP = 15
+        const val BUTTON_HEIGHT = 20
+        const val BUTTON_GAP = 8
         const val CARD_GAP = 10
         const val PADDING_TOP = 75
         const val PADDING_BOTTOM = 70
@@ -112,6 +115,16 @@ class LibraryDisclaimerScreen
 
         fun getExpandedCardHeight(): Int = 60
     }
+
+    private val panelWidth: Int get() = (width - 24).coerceIn(1, 440)
+    private val panelLeft: Int get() = (width - panelWidth) / 2
+    private val panelHeight: Int get() = (height - 16).coerceIn(1, 268)
+    private val panelTop: Int get() = (height - panelHeight) / 2
+    private val footerY: Int get() = panelTop + panelHeight - 30
+    private val descriptionLines get() = font.split(ModLang.translate("gui.library_setup.mod_description").component(), (panelWidth - 36).coerceAtLeast(1))
+    private val subtitleY: Int get() = panelTop + 44 + descriptionLines.size * font.lineHeight
+    private val infoLines get() = font.split(ModLang.translate("gui.library_setup.library_disclaimer_info").component(), (panelWidth - 36).coerceAtLeast(1))
+    private val cardsTop: Int get() = subtitleY + 15 + infoLines.size * font.lineHeight + 12
 
     private val libraries =
         listOf(
@@ -129,6 +142,7 @@ class LibraryDisclaimerScreen
 
     override fun init() {
         super.init()
+        if (!initializedState) {
         currentState =
             when {
                 BinStatusManager.areAllLibrariesInstalled() -> State.STATUS
@@ -136,6 +150,8 @@ class LibraryDisclaimerScreen
                 BinStatusManager.isAnyInstalled() -> State.STATUS
                 else -> State.DISCLAIMER
             }
+        initializedState = true
+        }
         rebuildWidgets()
     }
 
@@ -153,7 +169,7 @@ class LibraryDisclaimerScreen
     // Simplified button building with common pattern extraction
     private fun buildDisclaimerButtons() {
         val cx = width / 2
-        val bottomY = height - 40
+        val bottomY = footerY
 
         addButtonPair(
             cx,
@@ -163,7 +179,7 @@ class LibraryDisclaimerScreen
                     ModLang
                         .translate("gui.library_setup.install_in_background_btn")
                         .component()
-                        .withStyle(ChatFormatting.AQUA),
+                         .withStyle(ChatFormatting.GOLD),
                 ) { startBackgroundInstallation() },
             right =
                 ButtonData(
@@ -178,7 +194,7 @@ class LibraryDisclaimerScreen
 
     private fun buildStatusButtons() {
         val cx = width / 2
-        val bottomY = height - 40
+        val bottomY = footerY
         val allInstalled = BinStatusManager.areAllLibrariesInstalled()
         val isInstalling = BinStatusManager.isAnyInstalling()
 
@@ -188,8 +204,7 @@ class LibraryDisclaimerScreen
         val showInstallButton = !allInstalled && !isInstalling
 
         if (showInstallButton) {
-            val margin = 20
-            val availableWidth = width - margin * 2
+            val availableWidth = panelWidth - 32
             val buttonWidth = (availableWidth - Layout.BUTTON_GAP * 2) / 3
 
             val startX = cx - (buttonWidth * 3 + Layout.BUTTON_GAP * 2) / 2
@@ -231,7 +246,7 @@ class LibraryDisclaimerScreen
 
     private fun buildSkippedButtons() {
         val cx = width / 2
-        val bottomY = height - 40
+        val bottomY = footerY
 
         addButtonPair(
             cx,
@@ -276,20 +291,21 @@ class LibraryDisclaimerScreen
         left: ButtonData,
         right: ButtonData,
     ) {
-        val totalWidth = Layout.BUTTON_WIDTH * 2 + Layout.BUTTON_GAP
+        val buttonWidth = ((panelWidth - 32 - Layout.BUTTON_GAP) / 2).coerceAtMost(180)
+        val totalWidth = buttonWidth * 2 + Layout.BUTTON_GAP
         val leftX = x - totalWidth / 2
-        val rightX = leftX + Layout.BUTTON_WIDTH + Layout.BUTTON_GAP
+        val rightX = leftX + buttonWidth + Layout.BUTTON_GAP
 
         addRenderableWidget(
             Button
                 .builder(left.label, left.action)
-                .bounds(leftX, y, Layout.BUTTON_WIDTH, Layout.BUTTON_HEIGHT)
+                .bounds(leftX, y, buttonWidth, Layout.BUTTON_HEIGHT)
                 .build(),
         )
         addRenderableWidget(
             Button
                 .builder(right.label, right.action)
-                .bounds(rightX, y, Layout.BUTTON_WIDTH, Layout.BUTTON_HEIGHT)
+                .bounds(rightX, y, buttonWidth, Layout.BUTTON_HEIGHT)
                 .build(),
         )
     }
@@ -375,7 +391,12 @@ class LibraryDisclaimerScreen
 
         val drawDecorations = ModConfigs.client.renderLibrarySetupDecorations.get()
         if (drawDecorations) {
-            guiGraphics.fillGradient(0, 0, width, height, 0xE0000000.toInt(), 0xD0000000.toInt())
+            guiGraphics.fillGradient(0, 0, width, height, 0xC0101619.toInt(), 0xE0101416.toInt())
+            guiGraphics.fill(panelLeft + 3, panelTop + 4, panelLeft + panelWidth + 3, panelTop + panelHeight + 4, 0x60000000)
+            guiGraphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, 0xFF1B2124.toInt())
+            guiGraphics.renderOutline(panelLeft, panelTop, panelWidth, panelHeight, Theme.BORDER)
+            guiGraphics.fill(panelLeft + 1, panelTop + 1, panelLeft + panelWidth - 1, panelTop + 3, Theme.ACCENT_BRIGHT)
+            guiGraphics.fill(panelLeft + 16, footerY - 9, panelLeft + panelWidth - 16, footerY - 8, Theme.BORDER)
             renderTitle(guiGraphics)
 
             when (currentState) {
@@ -390,30 +411,24 @@ class LibraryDisclaimerScreen
         if (drawDecorations && currentState == State.DISCLAIMER) {
             hoveredCardIndex?.let { index ->
                 if (index in libraries.indices) {
-                    renderLibraryTooltip(guiGraphics, libraries[index], width / 2, height / 2)
+                    guiGraphics.renderTooltip(font, ModLang.translate("gui.library_setup.card_tooltip.click_to_open_site").component(), mouseX, mouseY)
                 }
             }
         }
     }
 
     private fun renderTitle(gfx: GuiGraphics) {
-        val titleScale = 1.8f
+        val titleScale = 1.25f
         val title = ModLang.translate("mod_display_name").component()
         gfx.pose().pushPose()
-        gfx.pose().translate((width / 2).toDouble(), Layout.TITLE_Y.toDouble(), 0.0)
+        gfx.pose().translate((panelLeft + 18).toDouble(), (panelTop + 16).toDouble(), 0.0)
         gfx.pose().scale(titleScale, titleScale, 1f)
-        gfx.drawCenteredString(font, title, 1, 1, 0x000000, 200)
-        gfx.drawCenteredString(font, title, 0, 0, Theme.ACCENT, 200)
+        gfx.drawString(font, title, 0, 0, Theme.ACCENT, false)
         gfx.pose().popPose()
 
-        gfx.drawCenteredString(
-            font,
-            ModLang.translate("mod_fork_subtitle").component().withStyle(ChatFormatting.GRAY),
-            width / 2,
-            Layout.TITLE_Y + 22,
-            Theme.ACCENT,
-            400,
-        )
+        descriptionLines.forEachIndexed { index, line ->
+            gfx.drawString(font, line, panelLeft + 18, panelTop + 34 + index * font.lineHeight, Theme.GRAY, false)
+        }
     }
 
     private fun renderDisclaimer(
@@ -430,7 +445,7 @@ class LibraryDisclaimerScreen
             font,
             ModLang.translate(subtitleKey).component(),
             cx,
-            Layout.SUBTITLE_Y,
+            subtitleY,
             Theme.ACCENT,
             400,
         )
@@ -438,7 +453,7 @@ class LibraryDisclaimerScreen
         // Info text
         val infoKey = "gui.library_setup.library_disclaimer_info"
 
-        renderWrappedText(gfx, ModLang.translate(infoKey).component(), cx, 68, 400, Theme.GRAY)
+        renderWrappedText(gfx, ModLang.translate(infoKey).component(), cx, subtitleY + 15, panelWidth - 36, Theme.GRAY)
 
         // Library cards
         renderDisclaimerCards(gfx, cx, mouseX, mouseY)
@@ -451,9 +466,9 @@ class LibraryDisclaimerScreen
         mouseY: Int,
     ) {
         cardDimensions.clear()
-        val cardWidth = 280
-        val cardHeight = 35
-        var currentY = 95
+        val cardWidth = panelWidth - 32
+        val cardHeight = ((footerY - 18 - cardsTop - Layout.CARD_GAP) / 2).coerceIn(20, 56)
+        var currentY = cardsTop
 
         hoveredCardIndex = null
 
@@ -474,7 +489,7 @@ class LibraryDisclaimerScreen
             )
 
             // Top accent
-            gfx.fill(dims.left, dims.top, dims.right, dims.top + 2, Theme.ACCENT_BRIGHT)
+            gfx.fill(dims.left, dims.top, dims.left + 2, dims.bottom, Theme.ACCENT_BRIGHT)
 
             // Border
             gfx.renderOutline(
@@ -486,9 +501,12 @@ class LibraryDisclaimerScreen
             )
 
             // Library name
-            val nameText = "▸ ${lib.name}"
-            val textY = dims.top + (dims.height - font.lineHeight) / 2
+            val nameText = lib.name
+            val textY = dims.top + 8
             gfx.drawString(font, nameText, dims.left + 10, textY, Theme.ACCENT, false)
+            font.split(Component.literal(lib.desc), dims.width - 24).take(if (cardHeight >= 48) 2 else if (cardHeight >= 34) 1 else 0).forEachIndexed { lineIndex, line ->
+                gfx.drawString(font, line, dims.left + 10, textY + 14 + lineIndex * font.lineHeight, Theme.GRAY_LIGHT, false)
+            }
 
             currentY += cardHeight + Layout.CARD_GAP
         }
@@ -573,33 +591,29 @@ class LibraryDisclaimerScreen
                 }
             }
 
-        gfx.drawCenteredString(font, Component.literal(subtitleText), cx, Layout.SUBTITLE_Y, subtitleColor, 200)
+        renderWrappedText(gfx, Component.literal(subtitleText), cx, subtitleY, panelWidth - 36, subtitleColor)
         renderLibraryCards(gfx, cx)
     }
 
     private fun calculateCardPositions(): List<CardDimensions> {
         val cx = width / 2
-        val cardWidth = Layout.getCardWidth(width)
+        val cardWidth = panelWidth - 32
         val positions = mutableListOf<CardDimensions>()
 
         var totalHeight = 0
         val heights =
-            BinStatusManager.LibraryType.entries.map { library ->
-                val status = BinStatusManager.getStatus(library)
-                if (status.isInstalling || (status.progress > 0 && !status.isComplete)) {
-                    Layout.getExpandedCardHeight()
-                } else {
-                    Layout.getCompactCardHeight()
-                }.also { totalHeight += it }
+            BinStatusManager.LibraryType.entries.map {
+                val availableCardHeight = ((footerY - 18 - cardsTop - Layout.CARD_GAP) / 2).coerceIn(32, 60)
+                availableCardHeight.also { totalHeight += it }
             }
         totalHeight += Layout.CARD_GAP * (heights.size - 1)
 
-        val availableHeight = height - Layout.PADDING_TOP - Layout.PADDING_BOTTOM
+        val availableHeight = footerY - 18 - cardsTop
         var currentY =
             if (totalHeight < availableHeight) {
-                Layout.PADDING_TOP + (availableHeight - totalHeight) / 2
+                cardsTop + (availableHeight - totalHeight) / 2
             } else {
-                Layout.PADDING_TOP
+                cardsTop
             }
 
         heights.forEach { cardHeight ->
@@ -633,24 +647,17 @@ class LibraryDisclaimerScreen
         status: BinStatusManager.InstallationStatus,
     ) {
         // Background
-        val bgColor =
-            when {
-                status.isComplete -> Theme.CARD_BG
-                status.isFailed -> Theme.ERROR
-                status.isInstalling -> Theme.INSTALLING
-                else -> Theme.CARD_BG
-            }
-        gfx.fill(dims.left, dims.top, dims.right, dims.bottom, bgColor)
+        gfx.fill(dims.left, dims.top, dims.right, dims.bottom, Theme.CARD_BG)
 
         // Top accent
         val accentColor =
             when {
-                status.isComplete -> 0xFF00FF00.toInt()
+                status.isComplete -> 0xFFA7C4A0.toInt()
                 status.isFailed -> 0xFFFF5555.toInt()
                 status.isInstalling -> Theme.ACCENT_BRIGHT
                 else -> Theme.ACCENT
             }
-        gfx.fill(dims.left, dims.top, dims.right, dims.top + 3, accentColor)
+        gfx.fill(dims.left, dims.top, dims.left + 2, dims.bottom, accentColor)
 
         // Border
         gfx.renderOutline(dims.left, dims.top, dims.width, dims.height, Theme.BORDER)
@@ -663,7 +670,7 @@ class LibraryDisclaimerScreen
                 status.isInstalling -> Theme.BLUE
                 else -> Theme.ACCENT
             }
-        gfx.drawString(font, "▸ ${library.displayName}", dims.left + 12, dims.top + 8, nameColor, false)
+        gfx.drawString(font, library.displayName, dims.left + 12, dims.top + 8, nameColor, false)
 
         // Status text
         val statusText = formatStatus(status.status)
@@ -695,7 +702,7 @@ class LibraryDisclaimerScreen
         val barW = dims.width - 50
         val barH = 6
         val barX = dims.x - barW / 2
-        val barY = dims.top + 26
+        val barY = dims.top + 23
 
         // Background
         gfx.fill(barX, barY, barX + barW, barY + barH, 0xFF222222.toInt())
@@ -703,8 +710,7 @@ class LibraryDisclaimerScreen
         // Fill
         val fillW = (barW * status.progress.coerceIn(0f, 1f)).toInt()
         if (fillW > 0) {
-            gfx.fill(barX, barY, barX + fillW, barY + barH, 0xFF00CC00.toInt())
-            gfx.fill(barX, barY, barX + fillW, barY + 2, 0xFF00FF00.toInt())
+            gfx.fill(barX, barY, barX + fillW, barY + barH, Theme.ACCENT_BRIGHT)
         }
 
         // Border
@@ -717,7 +723,9 @@ class LibraryDisclaimerScreen
             } else {
                 "${(status.progress * 100).toInt()}%"
             }
-        gfx.drawString(font, progressText, dims.x - font.width(progressText) / 2, barY + 10, Theme.GRAY_LIGHT, false)
+        if (dims.height >= 48) {
+            gfx.drawString(font, progressText, dims.x - font.width(progressText) / 2, barY + 10, Theme.GRAY_LIGHT, false)
+        }
     }
 
     private fun renderStatusMessage(
@@ -755,9 +763,8 @@ class LibraryDisclaimerScreen
 
     private fun renderSkipped(gfx: GuiGraphics) {
         val cx = width / 2
-        val cy = height / 2
-        val boxW = 460
-        val topY = cy - 80
+        val boxW = panelWidth - 32
+        val topY = subtitleY
         val maxTextWidth = boxW - 40
         val padding = 12
 
@@ -770,24 +777,46 @@ class LibraryDisclaimerScreen
         val boxH = padding + font.lineHeight + padding + (notice.size * font.lineHeight) + 5 + padding
 
         // Background
-        gfx.fill(cx - boxW / 2, topY, cx + boxW / 2, topY + boxH, Theme.WARNING)
-        gfx.renderOutline(cx - boxW / 2, topY, boxW, boxH, 0xFFFF5555.toInt())
+        gfx.fill(cx - boxW / 2, topY, cx + boxW / 2, minOf(topY + boxH, footerY - 18), Theme.CARD_BG)
+        gfx.fill(cx - boxW / 2, topY, cx - boxW / 2 + 2, minOf(topY + boxH, footerY - 18), Theme.ACCENT_BRIGHT)
 
         // Title
         val title =
             ModLang
                 .translate("gui.library_setup.manual_install_title")
                 .component()
-                .withStyle(ChatFormatting.RED, ChatFormatting.BOLD)
-        gfx.drawString(font, title, cx - font.width(title) / 2, topY + padding, 0xFFFFFF, false)
+                .withStyle(ChatFormatting.BOLD)
+        gfx.drawString(font, title, cx - font.width(title) / 2, topY + padding, Theme.ACCENT, false)
 
-        var textY = topY + padding + font.lineHeight + padding
+        val textTop = topY + padding + font.lineHeight + padding
+        val textBottom = footerY - 20
+        manualMaxScroll = (textTop + notice.size * font.lineHeight - textBottom).coerceAtLeast(0)
+        manualScroll = manualScroll.coerceIn(0, manualMaxScroll)
+        gfx.enableScissor(cx - boxW / 2 + padding, textTop, cx + boxW / 2 - padding, textBottom)
+        var textY = textTop - manualScroll
         notice.forEach { line ->
             if (line != FormattedCharSequence.EMPTY) {
                 gfx.drawString(font, line, cx - font.width(line) / 2, textY, 0xDDDDDD, false)
             }
             textY += font.lineHeight
         }
+        gfx.disableScissor()
+        if (manualMaxScroll > 0) {
+            val trackHeight = (textBottom - textTop).coerceAtLeast(1)
+            val thumbHeight = (trackHeight * trackHeight / (trackHeight + manualMaxScroll)).coerceAtLeast(8)
+            val thumbY = textTop + (trackHeight - thumbHeight) * manualScroll / manualMaxScroll
+            gfx.fill(cx + boxW / 2 - 5, thumbY, cx + boxW / 2 - 3, thumbY + thumbHeight, Theme.ACCENT_BRIGHT)
+        }
+    }
+
+    override fun mouseScrolled(mouseX: Double, mouseY: Double, scrollX: Double, scrollY: Double): Boolean {
+        if (ModConfigs.client.renderLibrarySetupDecorations.get() && currentState == State.SKIPPED && manualMaxScroll > 0 &&
+            mouseX >= panelLeft && mouseX <= panelLeft + panelWidth && mouseY >= subtitleY && mouseY < footerY - 9
+        ) {
+            manualScroll = (manualScroll - (scrollY * 18).toInt()).coerceIn(0, manualMaxScroll)
+            return true
+        }
+        return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY)
     }
 
     // Helper method for wrapped text
@@ -809,8 +838,8 @@ class LibraryDisclaimerScreen
         mouseY: Double,
         button: Int,
     ): Boolean {
-        if (currentState == State.DISCLAIMER && button == 0) {
-            hoveredCardIndex?.let { index ->
+        if (ModConfigs.client.renderLibrarySetupDecorations.get() && currentState == State.DISCLAIMER && button == 0) {
+            cardDimensions.indexOfFirst { it.contains(mouseX.toInt(), mouseY.toInt()) }.takeIf { it >= 0 }?.let { index ->
                 if (index in libraries.indices) {
                     Util.getPlatform().openUri(libraries[index].url)
                     return true

@@ -74,7 +74,9 @@ class AudioPlayer(
     @Volatile
     private var currentSoundInstance: SoundInstance? = null
 
-    private val intents = Channel<PlayerIntent>(Channel.UNLIMITED)
+    private val intents = Channel<PlayerIntent>(Channel.UNLIMITED, onUndeliveredElement = { intent ->
+        if (intent is PlayerIntent.StreamReady) runCatching { intent.stream.close() }
+    })
 
     val playerTerminated = AtomicBoolean(false)
 
@@ -141,7 +143,7 @@ class AudioPlayer(
                         }
                     } finally {
                         withContext(NonCancellable) {
-                            intents.close()
+                            intents.cancel()
                             doStopPlayback(ignoreTail = shouldCancelTails)
                             if (shouldCancelTails) {
                                 cancelTail()
@@ -258,7 +260,7 @@ class AudioPlayer(
 
                 currentAudioEffectInputStream = intent.stream
                 currentSoundInstance = intent.soundInstance
-
+                try {
                 if (intent.audioInfo.isLive) {
                     effectChain
                         .getEffects()
@@ -277,9 +279,27 @@ class AudioPlayer(
                 notifyAudioMetadata(intent.audioInfo)
 
                 transition(PlayerState.PLAYING)
+                } catch (e: Exception) {
+                    withContext(NonCancellable) {
+                        try {
+                            doStopPlayback(ignoreTail = true)
+                        } catch (cleanup: Exception) {
+                            e.addSuppressed(cleanup)
+                            runCatching { intent.stream.close() }
+                            currentAudioEffectInputStream = null
+                            currentSoundInstance = null
+                            activeAudioInfo = null
+                            clock.stop()
+                            isSeekingDisabled.set(false)
+                            _state.value = PlayerState.STOPPED
+                        }
+                    }
+                    throw e
+                }
             }
 
             is PlayerIntent.StreamFailed -> {
+                if (_state.value != PlayerState.LOADING || intent.streamGeneration != loadingGeneration.get()) return
                 doStopPlayback(ignoreTail = true)
                 isSeekingDisabled.set(intent.shouldDisableSeek)
                 if (intent.shouldRetry) {
@@ -288,6 +308,7 @@ class AudioPlayer(
             }
 
             is PlayerIntent.AudioFinished -> {
+                if (intent.streamGeneration != loadingGeneration.get()) return
                 startPlaybackJob?.cancelAndJoin()
                 notifyStreamEnd()
                 doStopPlayback()
@@ -322,9 +343,6 @@ class AudioPlayer(
             is PlayerIntent.NewRequest -> {
                 if (currentAudioRequest?.isSameSource(intent.req) == true) return
 
-                // Cancel in-flight resolution before changing the request
-                startPlaybackJob?.cancelAndJoin()
-
                 if (_state.value == PlayerState.PLAYING || _state.value == PlayerState.LOADING) return
                 doStopPlayback()
                 currentAudioRequest = intent.req
@@ -354,78 +372,42 @@ class AudioPlayer(
         val currentGeneration = loadingGeneration.get()
         startPlaybackJob =
             playerScope.launch(Dispatchers.IO) {
-                streamResolutionStartMillis.set(System.currentTimeMillis())
-                val source = AudioSourceResolver.resolve(request)
-                val resolvedStream =
-                    try {
-                        SourceStreamResolver.resolveInputStream(source, pos)
-                    } catch (e: CancellationException) {
-                        if (ClientConfig.debugAudioPlayer.get()) {
-                            "Audio player cancellation was requested!".debug()
-                        }
-                        throw e
-                    } catch (e: Exception) {
-                        if (ClientConfig.debugAudioPlayer.get()) {
-                            "[AUDIO PLAYER FAIL] The player failed, and a retry will be requested\n cause:${e.message ?: "no explicit cause.. this is bad"}"
-                                .debug()
-                        }
-                        if (isActive) intents.trySend(PlayerIntent.StreamFailed())
+                var ownedStream: InputStream? = null
+                try {
+                    streamResolutionStartMillis.set(System.currentTimeMillis())
+                    val source = AudioSourceResolver.resolve(request)
+                    val resolved = SourceStreamResolver.resolveInputStream(source, pos)
+                    ownedStream = resolved.inputStream
+                    ensureActive()
+                    if (resolved.status == SourceStreamResolver.Result.StreamStatus.FINISHED) {
+                        intents.trySend(PlayerIntent.AudioFinished(currentGeneration))
                         return@launch
                     }
-                if (!isActive) {
-                    resolvedStream.inputStream?.close()
-                    return@launch
-                }
-
-                if (resolvedStream.status == SourceStreamResolver.Result.StreamStatus.FINISHED) {
-                    resolvedStream.inputStream?.close()
-                    intents.trySend(PlayerIntent.AudioFinished)
-                    return@launch
-                }
-
-                if (resolvedStream.inputStream == null || resolvedStream.status == SourceStreamResolver.Result.StreamStatus.FAILED) {
-                    resolvedStream.inputStream?.close()
-                    if (pos > 0) {
-                        // Fall back to the start once — do not permanently disable seeking.
-                        // Remote seek often fails transiently; disabling made the GUI appear broken.
-                        "Seek to ${"%.1f".format(pos)}s failed; restarting from beginning".info()
-                        if (isActive) {
-                            intents.trySend(PlayerIntent.StreamFailed(shouldDisableSeek = false, shouldRetry = true))
-                        }
-                    } else if (isActive) {
-                        intents.trySend(PlayerIntent.StreamFailed(shouldDisableSeek = false, shouldRetry = false))
+                    val rawStream = resolved.inputStream
+                    if (rawStream == null || resolved.status == SourceStreamResolver.Result.StreamStatus.FAILED) {
+                        intents.trySend(PlayerIntent.StreamFailed(shouldRetry = pos > 0, streamGeneration = currentGeneration))
+                        return@launch
                     }
-                    return@launch
-                }
-
-                val stream =
-                    AudioEffectInputStream(
-                        resolvedStream.inputStream,
-                        effectChain,
-                        resolvedStream.audioInfo.sampleRate.toInt(),
-                        onStreamEnd = { handleStreamEnd() },
+                    val stream = AudioEffectInputStream(
+                        rawStream, effectChain, resolved.audioInfo.sampleRate.toInt(),
+                        onStreamEnd = { intents.trySend(PlayerIntent.AudioFinished(currentGeneration)); Unit },
                         onStreamHang = { handleStreamHang() },
                     )
-
-                val soundInstance = soundInstanceFactory(this@AudioPlayer, playerId, stream)
-                if (soundInstance is SampleRatedInstance) {
-                    soundInstance.sampleRate = resolvedStream.audioInfo.sampleRate.toInt()
+                    ownedStream = stream
+                    val soundInstance = soundInstanceFactory(this@AudioPlayer, playerId, stream)
+                    if (soundInstance is SampleRatedInstance) soundInstance.sampleRate = resolved.audioInfo.sampleRate.toInt()
+                    ensureActive()
+                    if (intents.trySend(PlayerIntent.StreamReady(stream, soundInstance, resolved.audioInfo, pos, currentGeneration)).isSuccess) {
+                        ownedStream = null // The state machine now owns the stream.
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (ClientConfig.debugAudioPlayer.get()) "Audio stream resolution failed: ${e.message}".debug()
+                    if (isActive) intents.trySend(PlayerIntent.StreamFailed(streamGeneration = currentGeneration))
+                } finally {
+                    runCatching { ownedStream?.close() }
                 }
-
-                if (!isActive) {
-                    stream.close()
-                    return@launch
-                }
-
-                intents.trySend(
-                    PlayerIntent.StreamReady(
-                        stream,
-                        soundInstance,
-                        resolvedStream.audioInfo,
-                        pos,
-                        currentGeneration,
-                    ),
-                )
             }
     }
 
@@ -500,6 +482,7 @@ class AudioPlayer(
     ) {
         startPlaybackJob?.cancelAndJoin()
         startPlaybackJob = null
+        loadingGeneration.incrementAndGet()
 
         val capturedStream = currentAudioEffectInputStream
         val capturedInstance = currentSoundInstance
@@ -570,8 +553,6 @@ class AudioPlayer(
             .filterIsInstance<MixerEffect>()
             .forEach { it.setFrozen(frozen) }
     }
-
-    private fun handleStreamEnd() = intents.trySend(PlayerIntent.AudioFinished)
 
     private fun handleStreamHang() = intents.trySend(PlayerIntent.AudioHanged)
 
